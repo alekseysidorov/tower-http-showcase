@@ -3,7 +3,9 @@ use showcase_api::{
     RenderClientError,
     model::{RenderTileRequest, RenderTileResponse, RuntimeKind},
 };
-use showcase_client::{RenderClient, into_tower_http_client, with_origin};
+use showcase_client::{BoxedHttpClient, RenderClient, into_tower_http_client};
+use tower::{BoxError, ServiceBuilder, util::BoxCloneSyncService};
+use tower_http_client::rewrite_uri::RewriteUriLayer;
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
     matchers::{body_json, method, path},
@@ -37,6 +39,27 @@ fn sample_response(tile_id: u32) -> RenderTileResponse {
     }
 }
 
+/// Compose the showcase client transport with a library `RewriteUriLayer` that
+/// resolves relative request URIs against a normalized worker origin.
+fn origin_service(origin: &str) -> BoxedHttpClient {
+    let mut base = reqwest::Url::parse(origin).unwrap();
+    if !base.path().ends_with('/') {
+        base.set_path(&format!("{}/", base.path()));
+    }
+    let service = ServiceBuilder::new()
+        .layer(RewriteUriLayer::new(
+            move |uri: &http::Uri| -> Result<http::Uri, BoxError> {
+                let path_and_query = uri.path_and_query().map_or("/", |pq| pq.as_str());
+                let relative = path_and_query.trim_start_matches('/');
+                base.join(relative)
+                    .map_err(BoxError::from)
+                    .and_then(|url| url.as_str().parse::<http::Uri>().map_err(BoxError::from))
+            },
+        ))
+        .service(into_tower_http_client(reqwest::Client::new()));
+    BoxCloneSyncService::new(service)
+}
+
 #[tokio::test]
 async fn render_client_sends_json_and_deserializes_response() {
     let mock_server = MockServer::start().await;
@@ -48,9 +71,7 @@ async fn render_client_sends_json_and_deserializes_response() {
         .mount(&mock_server)
         .await;
 
-    let service = into_tower_http_client(reqwest::Client::new());
-    let origin = mock_server.uri().parse().unwrap();
-    let mut client = RenderClient::new(with_origin(service, origin).unwrap());
+    let mut client = RenderClient::new(origin_service(&mock_server.uri()));
 
     let response = client.render_tile(sample_request()).await.unwrap();
 
@@ -58,7 +79,7 @@ async fn render_client_sends_json_and_deserializes_response() {
 }
 
 #[tokio::test]
-async fn with_origin_applies_a_path_prefix() {
+async fn origin_layer_applies_a_path_prefix() {
     let mock_server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/api/render"))
@@ -67,9 +88,7 @@ async fn with_origin_applies_a_path_prefix() {
         .mount(&mock_server)
         .await;
 
-    let service = into_tower_http_client(reqwest::Client::new());
-    let origin = format!("{}/api", mock_server.uri()).parse().unwrap();
-    let mut client = RenderClient::new(with_origin(service, origin).unwrap());
+    let mut client = RenderClient::new(origin_service(&format!("{}/api", mock_server.uri())));
 
     let response = client.render_tile(sample_request()).await.unwrap();
 
@@ -85,9 +104,7 @@ async fn non_success_status_maps_to_an_api_error() {
         .mount(&mock_server)
         .await;
 
-    let origin = mock_server.uri().parse().unwrap();
-    let service = into_tower_http_client(reqwest::Client::new());
-    let mut client = RenderClient::new(with_origin(service, origin).unwrap());
+    let mut client = RenderClient::new(origin_service(&mock_server.uri()));
     let error = client.render_tile(sample_request()).await.unwrap_err();
 
     assert!(matches!(
@@ -98,9 +115,7 @@ async fn non_success_status_maps_to_an_api_error() {
 
 #[tokio::test]
 async fn stopped_server_is_a_transport_error() {
-    let origin = "http://127.0.0.1:1".parse().unwrap();
-    let service = into_tower_http_client(reqwest::Client::new());
-    let mut client = RenderClient::new(with_origin(service, origin).unwrap());
+    let mut client = RenderClient::new(origin_service("http://127.0.0.1:1"));
     let error = client.render_tile(sample_request()).await.unwrap_err();
 
     assert!(matches!(error, RenderClientError::Transport(_)));
@@ -115,9 +130,7 @@ async fn malformed_success_response_is_a_protocol_error() {
         .mount(&mock_server)
         .await;
 
-    let origin = mock_server.uri().parse().unwrap();
-    let service = into_tower_http_client(reqwest::Client::new());
-    let mut client = RenderClient::new(with_origin(service, origin).unwrap());
+    let mut client = RenderClient::new(origin_service(&mock_server.uri()));
     let error = client.render_tile(sample_request()).await.unwrap_err();
 
     assert!(matches!(error, RenderClientError::Protocol(_)));
