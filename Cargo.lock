@@ -1735,10 +1735,10 @@ dependencies = [
  "png",
  "reqwest",
  "showcase-api",
+ "showcase-client",
  "tokio",
  "tower",
  "tower-http-client",
- "tower-reqwest",
 ]
 
 [[package]]

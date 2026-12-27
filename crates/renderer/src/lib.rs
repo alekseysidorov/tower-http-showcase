@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use showcase_api::model::{RenderTileRequest, RenderTileResponse};
+use showcase_api::model::{RenderTileRequest, RenderTileResponse, RuntimeKind};
 
 const IMAGE_REGION_MIN_RE: f64 = -2.0;
 const IMAGE_REGION_MAX_RE: f64 = 1.0;
@@ -196,6 +196,161 @@ pub fn write_png<W: std::io::Write>(
     encoder.write_header()?.write_image_data(pixels)
 }
 
+/// Per-worker rendering summary derived from tile responses.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WorkerSummary {
+    /// Worker identifier reported in the responses.
+    pub worker_id: String,
+    /// Runtime reported in the responses, in its serialized form.
+    pub runtime: RuntimeKind,
+    /// Number of tiles this worker rendered.
+    pub tile_count: usize,
+    /// Mean per-tile latency in milliseconds.
+    pub avg_latency_ms: f64,
+}
+
+/// Aggregate tile responses into deterministic per-worker summaries.
+///
+/// Responses are grouped by the `worker_id` and `runtime` they report. Each group's
+/// average latency is the mean of `render_duration_ms + artificial_delay_ms`: the total
+/// time the worker spent on a tile, including any configured artificial delay. That sum
+/// is the per-tile cost the client-side balancer observes, so a worker with a large
+/// `WORKER_DELAY_MS` shows a higher latency and is selected less often. Summaries are
+/// sorted by worker id, breaking ties by runtime, so output is independent of the order
+/// responses arrive.
+pub fn summarize_workers(responses: &[RenderTileResponse]) -> Vec<WorkerSummary> {
+    #[derive(Debug)]
+    struct Group {
+        worker_id: String,
+        runtime: RuntimeKind,
+        tile_count: usize,
+        total_latency_ms: f64,
+    }
+
+    let mut groups: Vec<Group> = Vec::new();
+    for response in responses {
+        let latency_ms = response.render_duration_ms + response.artificial_delay_ms;
+        match groups.iter_mut().find(|group| {
+            group.worker_id == response.worker_id && group.runtime == response.runtime
+        }) {
+            Some(group) => {
+                group.tile_count += 1;
+                group.total_latency_ms += latency_ms;
+            }
+            None => groups.push(Group {
+                worker_id: response.worker_id.clone(),
+                runtime: response.runtime,
+                tile_count: 1,
+                total_latency_ms: latency_ms,
+            }),
+        }
+    }
+
+    let mut summaries: Vec<WorkerSummary> = groups
+        .into_iter()
+        .map(|group| WorkerSummary {
+            avg_latency_ms: group.total_latency_ms / group.tile_count as f64,
+            worker_id: group.worker_id,
+            runtime: group.runtime,
+            tile_count: group.tile_count,
+        })
+        .collect();
+    summaries.sort_by(|a, b| {
+        a.worker_id
+            .cmp(&b.worker_id)
+            .then_with(|| runtime_label(a.runtime).cmp(runtime_label(b.runtime)))
+    });
+    summaries
+}
+
+/// Format per-worker summaries as an aligned table with a header row.
+///
+/// The columns are `worker`, `runtime`, `tiles`, and `avg latency`. `worker` and
+/// `runtime` are left-aligned; `tiles` and `avg latency` are right-aligned. Widths are
+/// computed from the content so variable-length worker ids keep the table aligned.
+pub fn format_worker_summary(summaries: &[WorkerSummary]) -> String {
+    let worker_width = summaries
+        .iter()
+        .map(|summary| summary.worker_id.len())
+        .max()
+        .unwrap_or(0)
+        .max(WORKER_HEADER.len());
+    let runtime_width = summaries
+        .iter()
+        .map(|summary| runtime_label(summary.runtime).len())
+        .max()
+        .unwrap_or(0)
+        .max(RUNTIME_HEADER.len());
+    let tiles_width = summaries
+        .iter()
+        .map(|summary| summary.tile_count.to_string().len())
+        .max()
+        .unwrap_or(0)
+        .max(TILES_HEADER.len());
+    let latency_width = summaries
+        .iter()
+        .map(|summary| format_latency(summary.avg_latency_ms).len())
+        .max()
+        .unwrap_or(0)
+        .max(LATENCY_HEADER.len());
+
+    let widths = (worker_width, runtime_width, tiles_width, latency_width);
+    let mut output = format_row(
+        WORKER_HEADER,
+        RUNTIME_HEADER,
+        TILES_HEADER,
+        LATENCY_HEADER,
+        widths,
+    );
+    for summary in summaries {
+        output.push_str(&format_row(
+            &summary.worker_id,
+            runtime_label(summary.runtime),
+            &summary.tile_count.to_string(),
+            &format_latency(summary.avg_latency_ms),
+            widths,
+        ));
+    }
+    output
+}
+
+const WORKER_HEADER: &str = "worker";
+const RUNTIME_HEADER: &str = "runtime";
+const TILES_HEADER: &str = "tiles";
+const LATENCY_HEADER: &str = "avg latency";
+
+/// The serialized runtime name, shared by display and deterministic ordering.
+fn runtime_label(runtime: RuntimeKind) -> &'static str {
+    match runtime {
+        RuntimeKind::Tokio => "tokio",
+        RuntimeKind::Compio => "compio",
+    }
+}
+
+fn format_latency(latency_ms: f64) -> String {
+    format!("{latency_ms:.0} ms")
+}
+
+fn format_row(
+    worker: &str,
+    runtime: &str,
+    tiles: &str,
+    latency: &str,
+    (worker_width, runtime_width, tiles_width, latency_width): (usize, usize, usize, usize),
+) -> String {
+    format!(
+        "{worker:<worker_width$}  {runtime:<runtime_width$}  {tiles:>tiles_width$}  {latency:>latency_width$}\n",
+        worker = worker,
+        runtime = runtime,
+        tiles = tiles,
+        latency = latency,
+        worker_width = worker_width,
+        runtime_width = runtime_width,
+        tiles_width = tiles_width,
+        latency_width = latency_width,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
@@ -344,5 +499,104 @@ mod tests {
 
         assert_eq!((info.width, info.height), (2, 1));
         assert_eq!(&decoded[..info.buffer_size()], &pixels);
+    }
+
+    fn tile_response(
+        worker_id: &str,
+        runtime: RuntimeKind,
+        render_ms: f64,
+        delay_ms: f64,
+    ) -> RenderTileResponse {
+        RenderTileResponse {
+            tile_id: 0,
+            worker_id: worker_id.to_owned(),
+            runtime,
+            width: 1,
+            height: 1,
+            pixels: vec![0, 0, 0],
+            render_duration_ms: render_ms,
+            artificial_delay_ms: delay_ms,
+        }
+    }
+
+    #[test]
+    fn summarize_workers_groups_by_worker_and_averages_latency() {
+        let responses = vec![
+            tile_response("worker-a", RuntimeKind::Tokio, 10.0, 0.0),
+            tile_response("worker-b", RuntimeKind::Tokio, 5.0, 5.0),
+            tile_response("worker-a", RuntimeKind::Tokio, 20.0, 0.0),
+        ];
+
+        let summaries = summarize_workers(&responses);
+
+        assert_eq!(summaries.len(), 2);
+        assert_eq!(summaries[0].worker_id, "worker-a");
+        assert_eq!(summaries[0].runtime, RuntimeKind::Tokio);
+        assert_eq!(summaries[0].tile_count, 2);
+        assert_eq!(summaries[0].avg_latency_ms, 15.0);
+        assert_eq!(summaries[1].worker_id, "worker-b");
+        assert_eq!(summaries[1].tile_count, 1);
+        assert_eq!(summaries[1].avg_latency_ms, 10.0);
+    }
+
+    #[test]
+    fn summarize_workers_latency_includes_the_artificial_delay() {
+        let responses = vec![tile_response("slow-worker", RuntimeKind::Tokio, 4.0, 96.0)];
+
+        let summaries = summarize_workers(&responses);
+
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].avg_latency_ms, 100.0);
+    }
+
+    #[test]
+    fn summarize_workers_is_sorted_by_worker_id_regardless_of_arrival() {
+        let responses = vec![
+            tile_response("worker-c", RuntimeKind::Tokio, 1.0, 0.0),
+            tile_response("worker-a", RuntimeKind::Tokio, 1.0, 0.0),
+            tile_response("worker-b", RuntimeKind::Tokio, 1.0, 0.0),
+        ];
+
+        let summaries = summarize_workers(&responses);
+        let ids: Vec<_> = summaries
+            .iter()
+            .map(|summary| summary.worker_id.as_str())
+            .collect();
+
+        assert_eq!(ids, ["worker-a", "worker-b", "worker-c"]);
+    }
+
+    #[test]
+    fn format_worker_summary_renders_a_header_and_one_row_per_worker() {
+        let summaries = vec![
+            WorkerSummary {
+                worker_id: "tokio-worker-1".to_owned(),
+                runtime: RuntimeKind::Tokio,
+                tile_count: 19,
+                avg_latency_ms: 84.0,
+            },
+            WorkerSummary {
+                worker_id: "tokio-worker-2".to_owned(),
+                runtime: RuntimeKind::Tokio,
+                tile_count: 45,
+                avg_latency_ms: 12.4,
+            },
+        ];
+
+        let table = format_worker_summary(&summaries);
+        let lines: Vec<_> = table.lines().collect();
+
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].contains("worker"));
+        assert!(lines[0].contains("runtime"));
+        assert!(lines[0].contains("tiles"));
+        assert!(lines[0].contains("avg latency"));
+        assert!(lines[1].contains("tokio-worker-1"));
+        assert!(lines[1].contains("tokio"));
+        assert!(lines[1].contains("19"));
+        assert!(lines[1].contains("84 ms"));
+        assert!(lines[2].contains("tokio-worker-2"));
+        assert!(lines[2].contains("45"));
+        assert!(lines[2].contains("12 ms"));
     }
 }

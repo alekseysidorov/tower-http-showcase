@@ -1,20 +1,32 @@
-use std::{env, fs::File, path::PathBuf};
+use std::{
+    env,
+    fs::File,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 use eyre::{Context as _, bail};
 use futures_util::{StreamExt as _, TryStreamExt as _};
-use http::{Uri, uri::PathAndQuery};
+use http::Uri;
 use showcase_api::model::RenderTileResponse;
-use showcase_renderer::{assemble_rgb, plan_tiles, write_png};
-use tower::{BoxError, ServiceBuilder, util::BoxCloneSyncService};
-use tower_http_client::{ResponseExt as _, ServiceExt as _, rewrite_uri::RewriteUriLayer};
-use tower_reqwest::HttpClientLayer;
+use showcase_client::{BoxedHttpClient, into_tower_http_client, with_origin};
+use showcase_renderer::{
+    TilePlan, assemble_rgb, format_worker_summary, plan_tiles, summarize_workers, write_png,
+};
+use tower::{
+    ServiceBuilder,
+    balance::p2c::Balance,
+    discover::ServiceList,
+    load::{CompleteOnResponse, PeakEwma},
+    util::BoxCloneSyncService,
+};
+use tower_http_client::{ResponseExt as _, ServiceExt as _};
 
-type WorkerClient =
-    BoxCloneSyncService<http::Request<reqwest::Body>, http::Response<reqwest::Body>, BoxError>;
+const DEFAULT_WORKER: &str = "http://127.0.0.1:8080";
 
 #[derive(Debug)]
 struct Args {
-    worker: Uri,
+    workers: Vec<Uri>,
     width: u32,
     height: u32,
     tile_size: u32,
@@ -25,7 +37,7 @@ struct Args {
 impl Args {
     fn parse() -> eyre::Result<Self> {
         let mut args = Self {
-            worker: "http://127.0.0.1:8080".parse()?,
+            workers: Vec::new(),
             width: 1024,
             height: 1024,
             tile_size: 128,
@@ -36,7 +48,7 @@ impl Args {
         while let Some(flag) = values.next() {
             if flag == "--help" || flag == "-h" {
                 println!(
-                    "Usage: showcase-renderer [--worker URI] [--width N] [--height N] [--tile-size N] [--max-iterations N] [--output PATH]"
+                    "Usage: showcase-renderer [--worker URI]... [--width N] [--height N] [--tile-size N] [--max-iterations N] [--output PATH]"
                 );
                 std::process::exit(0);
             }
@@ -44,7 +56,9 @@ impl Args {
                 .next()
                 .ok_or_else(|| eyre::eyre!("missing value for {flag}"))?;
             match flag.as_str() {
-                "--worker" => args.worker = value.parse().wrap_err("invalid worker URI")?,
+                "--worker" => args
+                    .workers
+                    .push(value.parse().wrap_err("invalid worker URI")?),
                 "--width" => args.width = value.parse().wrap_err("invalid image width")?,
                 "--height" => args.height = value.parse().wrap_err("invalid image height")?,
                 "--tile-size" => args.tile_size = value.parse().wrap_err("invalid tile size")?,
@@ -56,44 +70,51 @@ impl Args {
             }
         }
 
-        if args.worker.scheme().is_none() || args.worker.authority().is_none() {
-            bail!("--worker must be an absolute URI with a scheme and authority");
+        if args.workers.is_empty() {
+            args.workers.push(DEFAULT_WORKER.parse()?);
+        }
+        for worker in &args.workers {
+            if worker.scheme().is_none() || worker.authority().is_none() {
+                bail!("--worker must be an absolute URI with a scheme and authority");
+            }
         }
         Ok(args)
     }
 }
 
-fn make_worker_client(origin: Uri) -> eyre::Result<WorkerClient> {
-    let parts = origin.into_parts();
-    let scheme = parts
-        .scheme
-        .ok_or_else(|| eyre::eyre!("worker URI must include a scheme"))?;
-    let authority = parts
-        .authority
-        .ok_or_else(|| eyre::eyre!("worker URI must include an authority"))?;
-    let service = ServiceBuilder::new()
-        // Resolve relative HTTP client paths against the worker origin.
-        .layer(RewriteUriLayer::new(move |uri: &Uri| {
-            Uri::builder()
-                .scheme(scheme.clone())
-                .authority(authority.clone())
-                .path_and_query(
-                    uri.path_and_query()
-                        .cloned()
-                        .unwrap_or_else(|| PathAndQuery::from_static("/")),
-                )
-                .build()
-                .map_err(BoxError::from)
-        }))
-        .map_err(BoxError::from)
-        .layer(HttpClientLayer)
-        .service(reqwest::Client::new());
-    Ok(BoxCloneSyncService::new(service))
+/// Build one balanced, cloneable client over every worker.
+///
+/// Each worker gets the showcase client transport with its own origin rewrite, wrapped
+/// in `PeakEwma` load tracking. `Balance` then spreads requests across the workers with
+/// power-of-two choices, bounded by a buffer and a concurrency limit. The composed stack
+/// is boxed only at this homogeneous client boundary; no retry is added.
+fn make_balanced_client(workers: &[Uri]) -> eyre::Result<BoxedHttpClient> {
+    let nodes = workers
+        .iter()
+        .map(|origin| {
+            let inner = into_tower_http_client(reqwest::Client::new());
+            let inner = with_origin(inner, origin.clone())
+                .map_err(|error| eyre::eyre!("worker origin {origin} is invalid: {error}"))?;
+            Ok::<_, eyre::Report>(PeakEwma::new(
+                inner,
+                // Use a short default RTT until the first response is measured.
+                Duration::from_millis(10),
+                // Decay the peak-EWMA latency estimate over a 1s window.
+                1_000_000_000f64,
+                CompleteOnResponse::default(),
+            ))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let balanced = ServiceBuilder::new()
+        .buffer(256)
+        .concurrency_limit(16)
+        .service(Balance::new(ServiceList::new(nodes)));
+    Ok(BoxCloneSyncService::new(balanced))
 }
 
 async fn request_tile(
-    client: &mut WorkerClient,
-    tile: showcase_renderer::TilePlan,
+    client: &mut BoxedHttpClient,
+    tile: &TilePlan,
 ) -> eyre::Result<RenderTileResponse> {
     let response = client
         .post("/render")
@@ -101,6 +122,10 @@ async fn request_tile(
         .send()
         .await
         .map_err(eyre::Report::msg)?;
+    let status = response.status();
+    if !status.is_success() {
+        bail!("worker returned {status} for tile {}", tile.request.tile_id);
+    }
     Ok(response.body_reader().json().await?)
 }
 
@@ -108,16 +133,18 @@ async fn request_tile(
 async fn main() -> eyre::Result<()> {
     let args = Args::parse()?;
     let tiles = plan_tiles(args.width, args.height, args.tile_size, args.max_iterations)?;
-    let worker = make_worker_client(args.worker)?;
+    let client = make_balanced_client(&args.workers)?;
 
+    let started_at = Instant::now();
     let responses: Vec<_> = futures_util::stream::iter(tiles.iter().cloned())
         .map(|tile| {
-            let mut worker = worker.clone();
-            async move { request_tile(&mut worker, tile).await }
+            let mut client = client.clone();
+            async move { request_tile(&mut client, &tile).await }
         })
         .buffer_unordered(16)
         .try_collect()
         .await?;
+    let elapsed = started_at.elapsed();
 
     let pixels = assemble_rgb(args.width, args.height, &tiles, &responses)?;
     if let Some(parent) = args
@@ -133,12 +160,14 @@ async fn main() -> eyre::Result<()> {
         args.height,
         &pixels,
     )?;
+
+    let summaries = summarize_workers(&responses);
     println!(
-        "Rendered {}x{} image from {} tiles to {}",
-        args.width,
-        args.height,
-        tiles.len(),
-        args.output.display()
+        "Rendered {} tiles in {:.2}s",
+        responses.len(),
+        elapsed.as_secs_f64()
     );
+    print!("{}", format_worker_summary(&summaries));
+    println!("Output: {}", args.output.display());
     Ok(())
 }

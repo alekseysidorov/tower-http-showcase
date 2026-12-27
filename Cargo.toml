@@ -16,6 +16,7 @@ rust-version = "1.92"
 
 [workspace.dependencies]
 showcase-api = { path = "crates/api", version = "0.0.0" }
+showcase-client = { path = "crates/client", version = "0.0.0" }
 fractal-core = { path = "crates/fractal-core", version = "0.0.0" }
 
 axum = "0.8"

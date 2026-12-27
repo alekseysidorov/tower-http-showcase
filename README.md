@@ -55,17 +55,32 @@ curl http://127.0.0.1:8080/render \
 The response contains the tile metadata and row-major RGB8 pixel bytes as a
 JSON array.
 
-## Render a PNG through one worker
+## Render a PNG through the workers
 
-The renderer splits an image into tiles, sends them concurrently to one worker,
-and assembles the responses by tile coordinates before writing the PNG. The
-default output is `target/mandelbrot.png`.
+The renderer splits an image into tiles and sends them concurrently across the
+workers, reusing the same Tower `PeakEwma`/`Balance` client stack as the example
+above. Repeat `--worker` to add workers; it defaults to a single
+`http://127.0.0.1:8080`. Responses are assembled by tile coordinates before the
+PNG is written, then a per-worker summary is printed. The default output is
+`target/mandelbrot.png`.
 
 ```sh
 devenv shell cargo run -p showcase-renderer -- \
   --worker http://127.0.0.1:8080 \
+  --worker http://127.0.0.1:8081 \
   --width 1024 --height 1024 --tile-size 128 \
   --max-iterations 500 --output target/mandelbrot.png
+```
+
+A worker started with `WORKER_DELAY_MS` reports a higher average latency and is
+selected less often, so the balancer spreads tiles toward the faster worker:
+
+```text
+Rendered 64 tiles in 0.57s
+worker          runtime  tiles  avg latency
+tokio-worker-1  tokio       48        16 ms
+tokio-worker-2  tokio       16       211 ms
+Output: target/mandelbrot.png
 ```
 
 ## Tests

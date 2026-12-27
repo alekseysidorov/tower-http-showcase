@@ -8,6 +8,7 @@ publish = false
 
 [dependencies]
 showcase-api = { workspace = true }
+showcase-client = { workspace = true }
 
 eyre = { workspace = true }
 fractal-core = { workspace = true }
@@ -18,4 +19,3 @@ reqwest = { workspace = true }
 tokio = { workspace = true }
 tower = { workspace = true }
 tower-http-client = { workspace = true }
-tower-reqwest = { workspace = true }
