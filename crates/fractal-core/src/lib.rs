@@ -207,6 +207,77 @@ mod tests {
     }
 
     #[test]
+    fn tile_columns_map_the_region_from_left_to_right() {
+        // A zero-extent region keeps every pixel center on the real axis,
+        // where the classification is exact: re = -0.25 has a bounded orbit
+        // (|z| stays within 0.5) and re = 1.25 escapes after two iterations.
+        // All values are dyadic rationals, so f64 arithmetic is exact.
+        let spec = TileSpec {
+            region: ComplexRegion {
+                min_re: -1.0,
+                max_re: 2.0,
+                min_im: 0.0,
+                max_im: 0.0,
+            },
+            width: 2,
+            height: 1,
+            max_iterations: 64,
+        };
+
+        let tile = render_tile(&spec).unwrap();
+        let (columns, leftover) = tile.pixels.as_chunks::<3>();
+
+        assert!(leftover.is_empty());
+        assert_eq!(columns[0], [0, 0, 0]);
+        assert_ne!(columns[1], [0, 0, 0]);
+    }
+
+    #[test]
+    fn tile_rows_map_the_region_from_top_to_bottom() {
+        // The top row samples im = 2 (c = 2i escapes after two iterations)
+        // and the bottom row im = 0 (c = 0 is a fixed point), so a reversed
+        // row order would swap the black and colored pixels.
+        let spec = TileSpec {
+            region: ComplexRegion {
+                min_re: 0.0,
+                max_re: 0.0,
+                min_im: -1.0,
+                max_im: 3.0,
+            },
+            width: 1,
+            height: 2,
+            max_iterations: 64,
+        };
+
+        let tile = render_tile(&spec).unwrap();
+        let (rows, leftover) = tile.pixels.as_chunks::<3>();
+
+        assert!(leftover.is_empty());
+        assert_ne!(rows[0], [0, 0, 0]);
+        assert_eq!(rows[1], [0, 0, 0]);
+    }
+
+    #[test]
+    fn escape_iteration_reports_the_first_escape_step() {
+        // c = 1.25 first exceeds |z|^2 > 4 on the second iteration.
+        assert_eq!(escape_iteration(1.25, 0.0, 64), Some(2));
+        // c = 0.5 + 0.5i escapes on the fifth iteration; a smaller budget
+        // reports no escape rather than clamping to the budget.
+        assert_eq!(escape_iteration(0.5, 0.5, 4), None);
+        assert_eq!(escape_iteration(0.5, 0.5, 5), Some(5));
+    }
+
+    #[test]
+    fn bounded_orbits_never_escape() {
+        // c = 0 is a fixed point and c = -1 an exact two-cycle.
+        assert_eq!(escape_iteration(0.0, 0.0, 1000), None);
+        assert_eq!(escape_iteration(-1.0, 0.0, 1000), None);
+        // c = -2 lands on |z|^2 == 4, which the strict escape radius keeps
+        // inside the set.
+        assert_eq!(escape_iteration(-2.0, 0.0, 1000), None);
+    }
+
+    #[test]
     fn zero_dimensions_are_rejected() {
         let mut spec = point(0.0, 0.0, 100);
         spec.width = 0;
