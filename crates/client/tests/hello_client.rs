@@ -1,5 +1,7 @@
-use showcase_api::model::{HelloRequest, HelloResponse};
-use showcase_api::{HelloError, HelloService};
+use showcase_api::{
+    HelloError, HelloService,
+    model::{HelloRequest, HelloResponse},
+};
 use showcase_client::{HelloClient, into_tower_http_client, with_origin};
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
