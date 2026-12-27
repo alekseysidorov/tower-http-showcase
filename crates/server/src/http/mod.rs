@@ -109,4 +109,75 @@ mod tests {
         assert_eq!((tile.width, tile.height), (1, 1));
         assert_eq!(tile.pixels, [0, 0, 0]);
     }
+
+    #[tokio::test]
+    async fn render_route_reports_rendering_metadata() {
+        let state = AppState::with_worker(
+            DelayIter::new(0, Duration::from_millis(1)..Duration::from_millis(2)),
+            "metadata-worker",
+            Duration::from_millis(5),
+        )
+        .into();
+        let request = Request::builder()
+            .method("POST")
+            .uri("/render")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{"tile_id":3,"region":{"min_re":0.0,"max_re":0.0,"min_im":0.0,"max_im":0.0},"width":1,"height":1,"max_iterations":32}"#,
+            ))
+            .unwrap();
+
+        let response = make_router(state).oneshot(request).await.unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let tile: RenderTileResponse = serde_json::from_slice(&body).unwrap();
+
+        // The artificial delay is reported exactly as configured, while the
+        // measured render duration only has to be a plausible non-negative
+        // value, so the assertions stay independent of wall-clock noise.
+        assert_eq!(tile.artificial_delay_ms, 5.0);
+        assert!(tile.render_duration_ms.is_finite() && tile.render_duration_ms >= 0.0);
+    }
+
+    #[tokio::test]
+    async fn render_route_rejects_invalid_tile_requests() {
+        let state = AppState::with_worker(
+            DelayIter::new(0, Duration::from_millis(1)..Duration::from_millis(2)),
+            "reject-worker",
+            Duration::ZERO,
+        )
+        .into();
+        let request = Request::builder()
+            .method("POST")
+            .uri("/render")
+            .header(header::CONTENT_TYPE, "application/json")
+            // A zero width is rejected by fractal-core before rendering.
+            .body(Body::from(
+                r#"{"tile_id":1,"region":{"min_re":0.0,"max_re":0.0,"min_im":0.0,"max_im":0.0},"width":0,"height":1,"max_iterations":32}"#,
+            ))
+            .unwrap();
+
+        let response = make_router(state).oneshot(request).await.unwrap();
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn health_route_reports_ready() {
+        let state = AppState::new(DelayIter::new(
+            0,
+            Duration::from_millis(1)..Duration::from_millis(2),
+        ))
+        .into();
+        let request = Request::builder()
+            .method("GET")
+            .uri("/health")
+            .body(Body::empty())
+            .unwrap();
+
+        let response = make_router(state).oneshot(request).await.unwrap();
+
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    }
 }
