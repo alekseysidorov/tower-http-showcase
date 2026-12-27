@@ -245,6 +245,93 @@ mod tests {
     }
 
     #[test]
+    fn single_tile_plan_covers_the_whole_image() {
+        let tiles = plan_tiles(3, 2, 8, 64).unwrap();
+
+        assert_eq!(tiles.len(), 1);
+        assert_eq!((tiles[0].x, tiles[0].y), (0, 0));
+        assert_eq!((tiles[0].request.width, tiles[0].request.height), (3, 2));
+    }
+
+    #[test]
+    fn assembly_rejects_a_missing_tile_response() {
+        let tiles = plan_tiles(2, 2, 1, 16).unwrap();
+        let responses: Vec<_> = tiles[..3]
+            .iter()
+            .map(|tile| response(tile, [0, 0, 0]))
+            .collect();
+
+        assert_eq!(
+            assemble_rgb(2, 2, &tiles, &responses),
+            Err(RenderError::MissingTile)
+        );
+    }
+
+    #[test]
+    fn assembly_rejects_an_unknown_tile_response() {
+        let tiles = plan_tiles(1, 1, 1, 16).unwrap();
+        let mut stray = response(&tiles[0], [0, 0, 0]);
+        stray.tile_id = 7;
+
+        assert_eq!(
+            assemble_rgb(1, 1, &tiles, &[stray]),
+            Err(RenderError::UnknownTile)
+        );
+    }
+
+    #[test]
+    fn assembly_rejects_invalid_tile_responses() {
+        let tiles = plan_tiles(2, 1, 1, 16).unwrap();
+        let first = response(&tiles[0], [0, 0, 0]);
+        let second = response(&tiles[1], [1, 1, 1]);
+        let mut truncated = response(&tiles[0], [0, 0, 0]);
+        truncated.pixels.pop();
+
+        // A duplicate identifier and a short pixel buffer are both invalid.
+        assert_eq!(
+            assemble_rgb(2, 1, &tiles, &[first.clone(), first, second]),
+            Err(RenderError::InvalidTileResponse)
+        );
+        assert_eq!(
+            assemble_rgb(2, 1, &tiles, &[truncated]),
+            Err(RenderError::InvalidTileResponse)
+        );
+    }
+
+    #[test]
+    fn rendered_tiles_round_trip_through_a_decoded_png() {
+        let tiles = plan_tiles(5, 3, 2, 64).unwrap();
+        let colors: Vec<[u8; 3]> = (0..tiles.len()).map(|index| [index as u8, 0, 0]).collect();
+        // Deliver the responses in reverse completion order; assembly must
+        // place tiles by coordinates instead.
+        let responses: Vec<_> = tiles
+            .iter()
+            .zip(colors)
+            .rev()
+            .map(|(tile, color)| response(tile, color))
+            .collect();
+
+        let pixels = assemble_rgb(5, 3, &tiles, &responses).unwrap();
+        let mut encoded = Vec::new();
+        write_png(&mut encoded, 5, 3, &pixels).unwrap();
+
+        let mut reader = png::Decoder::new(Cursor::new(encoded)).read_info().unwrap();
+        let mut decoded = vec![0; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut decoded).unwrap();
+        assert_eq!((info.width, info.height), (5, 3));
+
+        let pixel_at = |x: u32, y: u32| {
+            let offset = ((y * 5 + x) * 3) as usize;
+            [decoded[offset], decoded[offset + 1], decoded[offset + 2]]
+        };
+        // Tile 0 is the 2x2 tile at the origin; tile 5 is the 1x1 tile at
+        // the bottom-right corner.
+        assert_eq!(pixel_at(0, 0), [0, 0, 0]);
+        assert_eq!(pixel_at(1, 1), [0, 0, 0]);
+        assert_eq!(pixel_at(4, 2), [5, 0, 0]);
+    }
+
+    #[test]
     fn png_output_has_expected_dimensions_and_rgb_pixels() {
         let pixels = [7, 8, 9, 10, 11, 12];
         let mut encoded = Vec::new();
