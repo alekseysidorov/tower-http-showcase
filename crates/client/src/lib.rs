@@ -2,8 +2,8 @@ use bytes::Bytes;
 use http::{Request, Response, Uri};
 use http_body_util::{BodyExt as _, Full, combinators::BoxBody};
 use showcase_api::{
-    HelloError, HelloService,
-    model::{HelloRequest, HelloResponse},
+    RenderClientError,
+    model::{RenderTileRequest, RenderTileResponse},
 };
 use tower::{BoxError, Service, ServiceBuilder};
 use tower_http::ServiceBuilderExt as _;
@@ -13,7 +13,7 @@ use tower_http_client::{
 };
 use tower_reqwest::HttpClientLayer;
 
-/// A request body that middleware can clone and replay (for example, on retry).
+/// A request body that middleware can clone and replay.
 pub type CloneableBody = Full<Bytes>;
 
 /// A normalized HTTP service boundary around the concrete reqwest transport.
@@ -42,7 +42,7 @@ pub fn into_tower_http_client(
         .service(client)
 }
 
-/// Add node-specific URI rewriting while preserving request path and query.
+/// Add per-worker URI rewriting while preserving request path and query.
 pub fn with_origin<S>(
     service: S,
     origin: Uri,
@@ -136,47 +136,46 @@ fn invalid_origin(message: &'static str) -> BoxError {
     std::io::Error::new(std::io::ErrorKind::InvalidInput, message).into()
 }
 
-/// Typed domain client over any normalized Tower HTTP service.
-pub struct HelloClient<S> {
+/// Typed render client over any normalized Tower HTTP service.
+pub struct RenderClient<S> {
     service: S,
 }
 
-impl<S> HelloClient<S> {
+impl<S> RenderClient<S> {
     pub fn new(service: S) -> Self {
         Self { service }
     }
 }
 
-impl<S> HelloService for HelloClient<S>
+impl<S> RenderClient<S>
 where
     S: Service<Request<CloneableBody>, Response = Response<BoxBody<Bytes, BoxError>>> + Send,
     S::Error: Send + 'static,
     S::Future: Send + 'static,
 {
-    type TransportError = S::Error;
-
-    async fn say_hello(
+    /// Render one tile by posting the request to the worker's `/render` route.
+    pub async fn render_tile(
         &mut self,
-        request: HelloRequest,
-    ) -> Result<HelloResponse, HelloError<S::Error>> {
+        request: RenderTileRequest,
+    ) -> Result<RenderTileResponse, RenderClientError<S::Error>> {
         let response = self
             .service
-            .get("/hello")
+            .post("/render")
             .json(&request)
-            .map_err(|error| HelloError::Protocol(error.to_string()))?
+            .map_err(|error| RenderClientError::Protocol(error.to_string()))?
             .send()
             .await
-            .map_err(HelloError::Transport)?;
+            .map_err(RenderClientError::Transport)?;
 
         let status = response.status();
         if !status.is_success() {
-            return Err(HelloError::Api(status));
+            return Err(RenderClientError::Api(status));
         }
 
         response
             .body_reader()
-            .json::<HelloResponse>()
+            .json::<RenderTileResponse>()
             .await
-            .map_err(|error| HelloError::Protocol(error.to_string()))
+            .map_err(|error| RenderClientError::Protocol(error.to_string()))
     }
 }

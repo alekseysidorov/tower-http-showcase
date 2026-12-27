@@ -1,39 +1,17 @@
 use std::{env, net::SocketAddr, str::FromStr, time::Duration};
 
 use eyre::WrapErr as _;
-use serde::{Deserialize, Serialize};
 
 #[derive(Debug)]
 pub struct AppConfig {
-    pub nodes_count: u16,
-    pub response_delays: ResponseDelays,
     pub worker_id: String,
     pub listen_addr: SocketAddr,
     pub worker_delay: Duration,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ResponseDelays {
-    #[serde(with = "humantime_serde")]
-    pub min: Duration,
-    #[serde(with = "humantime_serde")]
-    pub max: Duration,
-}
-
-impl Default for ResponseDelays {
-    fn default() -> Self {
-        Self {
-            min: Duration::from_millis(1),
-            max: Duration::from_millis(250),
-        }
-    }
-}
-
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            nodes_count: 16,
-            response_delays: Default::default(),
             worker_id: "tokio-worker-1".to_owned(),
             listen_addr: SocketAddr::from(([0, 0, 0, 0], 8080)),
             worker_delay: Duration::ZERO,

@@ -14,9 +14,7 @@ axum = { workspace = true }
 fractal-core = { workspace = true }
 eyre = { workspace = true }
 headers = { workspace = true }
-humantime-serde = { workspace = true }
 log = { workspace = true }
-rand = { workspace = true }
 serde = { workspace = true }
 structured-logger = { workspace = true }
 tokio = { workspace = true }

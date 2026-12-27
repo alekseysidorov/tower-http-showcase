@@ -8,8 +8,8 @@ use std::{
 use eyre::{Context as _, bail};
 use futures_util::{StreamExt as _, TryStreamExt as _};
 use http::Uri;
-use showcase_api::model::RenderTileResponse;
-use showcase_client::{BoxedHttpClient, into_tower_http_client, with_origin};
+use showcase_api::{RenderClientError, model::RenderTileResponse};
+use showcase_client::{BoxedHttpClient, RenderClient, into_tower_http_client, with_origin};
 use showcase_renderer::{
     TilePlan, assemble_rgb, format_worker_summary, plan_tiles, summarize_workers, write_png,
 };
@@ -20,7 +20,6 @@ use tower::{
     load::{CompleteOnResponse, PeakEwma},
     util::BoxCloneSyncService,
 };
-use tower_http_client::{ResponseExt as _, ServiceExt as _};
 
 const DEFAULT_WORKER: &str = "http://127.0.0.1:8080";
 
@@ -116,17 +115,18 @@ async fn request_tile(
     client: &mut BoxedHttpClient,
     tile: &TilePlan,
 ) -> eyre::Result<RenderTileResponse> {
-    let response = client
-        .post("/render")
-        .json(&tile.request)?
-        .send()
+    let mut render_client = RenderClient::new(client.clone());
+    render_client
+        .render_tile(tile.request.clone())
         .await
-        .map_err(eyre::Report::msg)?;
-    let status = response.status();
-    if !status.is_success() {
-        bail!("worker returned {status} for tile {}", tile.request.tile_id);
-    }
-    Ok(response.body_reader().json().await?)
+        .map_err(|error| match error {
+            RenderClientError::Transport(error) => eyre::Report::msg(error),
+            RenderClientError::Api(status) => eyre::eyre!("worker returned {status}"),
+            RenderClientError::Protocol(message) => {
+                eyre::eyre!("malformed worker response: {message}")
+            }
+        })
+        .wrap_err_with(|| format!("rendering tile {}", tile.request.tile_id))
 }
 
 #[tokio::main]

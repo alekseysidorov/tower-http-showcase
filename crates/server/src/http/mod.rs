@@ -8,7 +8,6 @@ use crate::state::SharedAppState;
 pub fn make_router(state: SharedAppState) -> Router {
     Router::new()
         .route("/health", get(routes::health_check))
-        .route("/hello", get(routes::hello_world))
         .route("/render", post(routes::render_tile))
         .with_state(state)
 }
@@ -18,22 +17,12 @@ mod routes {
 
     use axum::{Json, extract::State, http::StatusCode};
     use fractal_core::{TileSpec, render_tile as render};
-    use showcase_api::model::{
-        HelloRequest, HelloResponse, RenderTileRequest, RenderTileResponse, RuntimeKind,
-    };
+    use showcase_api::model::{RenderTileRequest, RenderTileResponse, RuntimeKind};
 
-    use crate::state::{HelloService, SharedAppState};
+    use crate::state::SharedAppState;
 
     pub async fn health_check() -> StatusCode {
         StatusCode::NO_CONTENT
-    }
-
-    pub async fn hello_world(
-        State(state): State<SharedAppState>,
-        Json(request): Json<HelloRequest>,
-    ) -> Result<Json<HelloResponse>, StatusCode> {
-        let message = state.hello_service().say_hello(&request.name).await;
-        Ok(Json(HelloResponse { message }))
     }
 
     pub async fn render_tile(
@@ -78,16 +67,11 @@ mod tests {
     use tower::ServiceExt as _;
 
     use super::make_router;
-    use crate::{delay_iter::DelayIter, state::AppState};
+    use crate::state::AppState;
 
     #[tokio::test]
     async fn render_route_returns_a_valid_tile_response() {
-        let state = AppState::with_worker(
-            DelayIter::new(0, Duration::from_millis(1)..Duration::from_millis(2)),
-            "integration-worker",
-            Duration::ZERO,
-        )
-        .into();
+        let state = AppState::new("integration-worker", Duration::ZERO).into();
         let request = Request::builder()
             .method("POST")
             .uri("/render")
@@ -112,12 +96,7 @@ mod tests {
 
     #[tokio::test]
     async fn render_route_reports_rendering_metadata() {
-        let state = AppState::with_worker(
-            DelayIter::new(0, Duration::from_millis(1)..Duration::from_millis(2)),
-            "metadata-worker",
-            Duration::from_millis(5),
-        )
-        .into();
+        let state = AppState::new("metadata-worker", Duration::from_millis(5)).into();
         let request = Request::builder()
             .method("POST")
             .uri("/render")
@@ -142,12 +121,7 @@ mod tests {
 
     #[tokio::test]
     async fn render_route_rejects_invalid_tile_requests() {
-        let state = AppState::with_worker(
-            DelayIter::new(0, Duration::from_millis(1)..Duration::from_millis(2)),
-            "reject-worker",
-            Duration::ZERO,
-        )
-        .into();
+        let state = AppState::new("reject-worker", Duration::ZERO).into();
         let request = Request::builder()
             .method("POST")
             .uri("/render")
@@ -165,11 +139,7 @@ mod tests {
 
     #[tokio::test]
     async fn health_route_reports_ready() {
-        let state = AppState::new(DelayIter::new(
-            0,
-            Duration::from_millis(1)..Duration::from_millis(2),
-        ))
-        .into();
+        let state = AppState::new("health-worker", Duration::ZERO).into();
         let request = Request::builder()
             .method("GET")
             .uri("/health")
